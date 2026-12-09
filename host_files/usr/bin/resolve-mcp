@@ -1,0 +1,85 @@
+#!/usr/bin/python3
+"""resolve-mcp: stdio <-> unix socket bridge for the davincibox ResolveMCP bridge.
+
+Use this as the local MCP server command in your MCP client (opencode,
+Claude Desktop, Codex, ...). It connects to the unix socket exposed by
+resolve-mcp-bridge running inside the davincibox container and relays MCP
+traffic verbatim between the client's stdio and the socket.
+
+Usage (on the host):
+    resolve-mcp [socket-path]
+
+Environment:
+    RESOLVE_MCP_SOCKET   Socket path (default /tmp/davinci-resolve-mcp.sock)
+
+The bridge inside the container must be running; start it with:
+    podman exec -d davincibox resolve-mcp-bridge --daemon
+"""
+
+import os
+import socket
+import sys
+import threading
+
+DEFAULT_SOCKET = "/tmp/davinci-resolve-mcp.sock"
+
+
+def main():
+    sock_path = (
+        sys.argv[1]
+        if len(sys.argv) > 1
+        else os.environ.get("RESOLVE_MCP_SOCKET", DEFAULT_SOCKET)
+    )
+
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.connect(sock_path)
+    except OSError as exc:
+        sys.stderr.write(
+            f"resolve-mcp: cannot connect to {sock_path}: {exc}\n"
+            "Is the davincibox bridge running? Start it with:\n"
+            "  podman exec -d davincibox resolve-mcp-bridge --daemon\n"
+        )
+        return 1
+
+    def stdin_to_sock():
+        try:
+            while True:
+                data = os.read(0, 65536)
+                if not data:
+                    break
+                sock.sendall(data)
+        except OSError:
+            pass
+        finally:
+            try:
+                sock.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+
+    def sock_to_stdout():
+        try:
+            while True:
+                data = sock.recv(65536)
+                if not data:
+                    break
+                os.write(1, data)
+        except OSError:
+            pass
+
+    t_in = threading.Thread(target=stdin_to_sock, daemon=True)
+    t_out = threading.Thread(target=sock_to_stdout, daemon=True)
+    t_in.start()
+    t_out.start()
+
+    # Exit as soon as either direction ends (client gone or bridge gone).
+    t_in.join()
+    try:
+        sock.close()
+    except OSError:
+        pass
+    os._exit(0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
