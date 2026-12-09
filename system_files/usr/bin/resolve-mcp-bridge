@@ -1,0 +1,188 @@
+#!/usr/bin/python3
+"""resolve-mcp-bridge: expose ResolveMCP (stdio-only) over a unix socket.
+
+DaVinci Resolve Studio 21.1+ ships ResolveMCP, an official MCP server that
+speaks MCP over stdio only (no HTTP/network mode). When Resolve runs inside
+a davincibox container, host-side MCP clients cannot spawn it directly.
+
+This bridge listens on a unix socket (in /tmp, which davincibox shares with
+the host) and spawns one ResolveMCP process per connection, relaying bytes
+verbatim. Host clients connect through a thin stdio wrapper (see
+host_files/usr/bin/resolve-mcp), so any MCP client can drive Resolve.
+
+Usage (inside the container):
+    resolve-mcp-bridge --daemon
+    resolve-mcp-bridge --socket /tmp/davinci-resolve-mcp.sock
+
+Environment:
+    RESOLVE_MCP_BIN    Path to ResolveMCP (default /opt/resolve/bin/ResolveMCP)
+    RESOLVE_MCP_SOCKET Default socket path (default /tmp/davinci-resolve-mcp.sock)
+"""
+
+import argparse
+import os
+import signal
+import socket
+import subprocess
+import sys
+import threading
+
+DEFAULT_SOCKET = "/tmp/davinci-resolve-mcp.sock"
+LOG_PATH = "/tmp/resolve-mcp-bridge.log"
+PID_PATH = "/tmp/davinci-resolve-mcp.pid"
+RESOLVE_MCP_BIN = os.environ.get("RESOLVE_MCP_BIN", "/opt/resolve/bin/ResolveMCP")
+
+_children_lock = threading.Lock()
+_children = set()
+
+
+def _pump(reader_fd, write, on_eof):
+    """Read from reader_fd until EOF/error, writing chunks; call on_eof at end."""
+    try:
+        while True:
+            data = os.read(reader_fd, 65536)
+            if not data:
+                break
+            write(data)
+    except OSError:
+        pass
+    finally:
+        try:
+            on_eof()
+        except OSError:
+            pass
+
+
+def _terminate_children():
+    with _children_lock:
+        procs = list(_children)
+    for proc in procs:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
+
+def _shutdown_handler(signum, frame):
+    _terminate_children()
+    sys.exit(0)
+
+
+def handle_conn(conn):
+    """Serve one client connection with a dedicated ResolveMCP process."""
+    proc = subprocess.Popen(
+        [RESOLVE_MCP_BIN],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=None,  # inherit bridge stderr for debuggability
+    )
+    with _children_lock:
+        _children.add(proc)
+
+    client_gone = threading.Event()
+
+    def write_to_proc(data):
+        proc.stdin.write(data)
+        proc.stdin.flush()
+
+    def client_to_proc():
+        _pump(
+            conn.fileno(),
+            write_to_proc,
+            lambda: (client_gone.set(), proc.terminate()),
+        )
+
+    def proc_to_client():
+        _pump(
+            proc.stdout.fileno(),
+            lambda data: conn.sendall(data),
+            lambda: conn.shutdown(socket.SHUT_WR),
+        )
+
+    t_in = threading.Thread(target=client_to_proc, daemon=True)
+    t_out = threading.Thread(target=proc_to_client, daemon=True)
+    t_in.start()
+    t_out.start()
+
+    # Blocks until ResolveMCP exits (client disconnect terminates it, or it
+    # exits on its own when Resolve is unreachable).
+    proc.wait()
+    t_in.join(timeout=5)
+    t_out.join(timeout=5)
+    for stream in (proc.stdin, proc.stdout):
+        try:
+            if stream:
+                stream.close()
+        except OSError:
+            pass
+    try:
+        conn.close()
+    except OSError:
+        pass
+    with _children_lock:
+        _children.discard(proc)
+
+
+def daemonize():
+    if os.fork() > 0:
+        os._exit(0)
+    os.setsid()
+    if os.fork() > 0:
+        os._exit(0)
+    os.chdir("/")
+    os.umask(0o022)
+    try:
+        log = open(LOG_PATH, "ab", buffering=0)
+    except PermissionError:
+        # Shared log owned by another uid (e.g. a root-run instance); use a
+        # per-uid log instead of dying silently.
+        log = open(f"{LOG_PATH}.{os.getuid()}", "ab", buffering=0)
+    os.dup2(log.fileno(), 0)
+    os.dup2(log.fileno(), 1)
+    os.dup2(log.fileno(), 2)
+    with open(PID_PATH, "w") as pidfile:
+        pidfile.write(f"{os.getpid()}\n")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--socket",
+        default=os.environ.get("RESOLVE_MCP_SOCKET", DEFAULT_SOCKET),
+        help=f"unix socket path to listen on (default: {DEFAULT_SOCKET})",
+    )
+    parser.add_argument(
+        "--daemon",
+        action="store_true",
+        help=f"double-fork into background (pidfile {PID_PATH}, log {LOG_PATH})",
+    )
+    args = parser.parse_args()
+
+    if not os.path.exists(RESOLVE_MCP_BIN):
+        sys.exit(f"ResolveMCP not found at {RESOLVE_MCP_BIN}; set RESOLVE_MCP_BIN")
+
+    if args.daemon:
+        daemonize()
+
+    # Replace any stale socket from a previous run.
+    try:
+        os.unlink(args.socket)
+    except FileNotFoundError:
+        pass
+
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(args.socket)
+    srv.listen(16)
+    os.chmod(args.socket, 0o700)
+
+    signal.signal(signal.SIGTERM, _shutdown_handler)
+    signal.signal(signal.SIGINT, _shutdown_handler)
+
+    print(f"resolve-mcp-bridge listening on {args.socket}", file=sys.stderr)
+    while True:
+        conn, _ = srv.accept()
+        threading.Thread(target=handle_conn, args=(conn,), daemon=True).start()
+
+
+if __name__ == "__main__":
+    main()
